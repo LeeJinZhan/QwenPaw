@@ -15,6 +15,7 @@ from .protocol import (
     PROTOCOL_VERSION,
     GatewayProtocolError,
     canonical_payload_hash,
+    normalize_registered_file_ids,
     validate_tool_permit,
 )
 
@@ -306,7 +307,10 @@ class GatewayClient:
         error_code: str = "",
         *,
         knowledge_sources: list[dict[str, Any]] | None = None,
+        registered_file_ids: list[str] | None = None,
     ) -> dict[str, Any]:
+        if registered_file_ids is not None:
+            registered_file_ids = normalize_registered_file_ids(registered_file_ids)
         protocol = {
             "protocol_version": PROTOCOL_VERSION,
             "message_type": "tool.result",
@@ -325,6 +329,7 @@ class GatewayClient:
             "error_code": str(error_code or "")[:128],
             **protocol,
             **({"knowledge_sources": knowledge_sources} if knowledge_sources is not None else {}),
+            **({"registered_file_ids": registered_file_ids} if registered_file_ids is not None else {}),
         }
         last_error: Exception | None = None
         for attempt in range(_RESULT_ATTEMPTS):
@@ -348,6 +353,7 @@ class GatewayClient:
             error_code=error_code,
             protocol=protocol,
             knowledge_sources=knowledge_sources,
+            registered_file_ids=registered_file_ids,
         )
         return {
             "tool_call_id": str(tool_call_id),
@@ -424,6 +430,8 @@ class GatewayClient:
                     "error_code": str(record.get("error_code") or "")[:128],
                     **dict(protocol),
                     **({"knowledge_sources": record["knowledge_sources"]} if "knowledge_sources" in record else {}),
+                    **({"registered_file_ids": normalize_registered_file_ids(record["registered_file_ids"])}
+                       if "registered_file_ids" in record else {}),
                 }
             )
             if response.get("tool_call_id") != record.get("tool_call_id"):

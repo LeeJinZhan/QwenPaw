@@ -46,6 +46,7 @@ from bank_runtime.personalization import (
     BankRuntimePersonalizationRedactionHook,
 )
 from bank_runtime.router import build_ingress_router
+from bank_runtime.mcp_files import BankRuntimeMcpFileReferenceHook
 from bank_runtime.session import (
     ManagedSessionCleanupHook,
     ManagedSessionCommitHook,
@@ -92,6 +93,7 @@ class BankRuntimePlugin:
         api.register_runtime_hook(BankRuntimeGatewayInstallHook())
         api.register_runtime_hook(BankRuntimeToolVisibilityHook())
         api.register_runtime_hook(BankRuntimeSandboxInstallHook())
+        api.register_runtime_hook(BankRuntimeMcpFileReferenceHook())
         api.register_runtime_hook(BankRuntimeAttachmentPrepareHook())
         api.register_runtime_hook(BankRuntimePersonalizationRedactionHook())
         api.register_runtime_hook(ManagedSessionCommitHook())

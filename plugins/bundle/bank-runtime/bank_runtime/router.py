@@ -15,6 +15,7 @@ from .auth import require_service_identity
 from .events import project_sse_stream
 from .production_guard import require_production_readiness
 from .release import BANK_RUNTIME_PLUGIN_VERSION
+from .mcp_files import McpFileContextError, parse_mcp_files
 
 
 def _trusted_agent_id(
@@ -81,6 +82,10 @@ def _validated_chat_request(
                 status_code=400,
                 detail="sandbox_context.task_id must match runtime_task_id",
             )
+    try:
+        parse_mcp_files(payload.get("runtime_mcp_files"))
+    except McpFileContextError as exc:
+        raise HTTPException(status_code=400, detail="Runtime MCP file metadata is invalid") from exc
     return runtime_task_id, session_id, user_id, AgentRequest(**payload)
 
 

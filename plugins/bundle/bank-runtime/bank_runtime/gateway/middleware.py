@@ -8,7 +8,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from contextlib import aclosing, nullcontext
-from copy import copy
+from copy import copy, deepcopy
 import asyncio
 import json
 import logging
@@ -929,7 +929,7 @@ class BankRuntimeGatewayMiddleware(MiddlewareBase):
         key = (str(tool_name), canonical_payload_hash(tool_input))
         self._prepared[key].append(
             _PreparedExecution(
-                key[0], key[1], dict(preflight), native_skill=native_skill,
+                key[0], key[1], deepcopy(preflight), native_skill=native_skill,
                 personal_skill=personal_skill,
                 history_recall=history_recall,
             )
@@ -952,15 +952,30 @@ class BankRuntimeGatewayMiddleware(MiddlewareBase):
         prepared.claimed = True
         return prepared
 
-    async def _authorized_native_call(self, tool_name, tool_input, next_handler, tool_call_id=""):
+    async def _authorized_native_call(self, tool_name, tool_input, next_handler, tool_call_id="", *, preflight=None):
         from .document_access import DOCUMENT_TOOLS, DocumentAccessError, approved_document_grant
         from qwenpaw.drivers.mcp_context import current_mcp_metadata
         from ..mcp_context import caller_context, stream_with_mcp_metadata
+        from ..mcp_files import CALL_METADATA_KEYS, McpFileContextError, validated_call_file_metadata
 
         if self.caller_identity_error:
             raise GatewayError("可信调用身份无效，本次未执行。", code="UNAUTHORIZED",
                                failure_metadata={"execution_status": "not_started", "retryable": False})
-        metadata = current_mcp_metadata() or {}
+        metadata = dict(current_mcp_metadata() or {})
+        # Credentials belong to the unique admitted call. Never inherit them
+        # from an outer context, model arguments, or a preceding tool execution.
+        for field in (*CALL_METADATA_KEYS, "mcp_file_metadata"):
+            metadata.pop(field, None)
+        try:
+            metadata.update(validated_call_file_metadata(
+                preflight,
+                task_id=str(getattr(getattr(self.client, "config", None), "task_id", "") or ""),
+                tool_name=tool_name,
+                tool_input=tool_input,
+                tool_call_id=tool_call_id,
+            ))
+        except McpFileContextError as exc:
+            raise GatewayError("Runtime MCP file authorization is invalid", code="FILE_ACCESS_DENIED") from exc
         if self.caller_identity is not None:
             metadata["bank_runtime_context"] = caller_context(self.caller_identity)
         raw_name = tool_name.removeprefix("MinerU__")
@@ -1272,7 +1287,9 @@ class BankRuntimeGatewayMiddleware(MiddlewareBase):
                     result_reported = True
                 yield response
                 return
-            async with aclosing(self._authorized_native_call(tool_name, tool_input, next_handler, tool_call_id)) as native_stream:
+            async with aclosing(self._authorized_native_call(
+                tool_name, tool_input, next_handler, tool_call_id, preflight=prepared.preflight,
+            )) as native_stream:
                 async for item in native_stream:
                     if isinstance(item, ToolResponse) and not result_reported:
                         self.document_reads.observe(tool_name, tool_input, item.content, item.state == ToolResultState.SUCCESS)
@@ -1298,6 +1315,12 @@ class BankRuntimeGatewayMiddleware(MiddlewareBase):
                                         self.unresolved_file_operations.difference_update(recovered - failed_keys)
                                         self.document_reads.recover_sources({key.removeprefix("parse:") for key in recovered - failed_keys}, preserve_file_id=key.removeprefix("parse:"))
                         status, error_code = _result_status(item)
+                        registered_file_ids = None
+                        if prepared.preflight.get("mcp_file_metadata"):
+                            from ..mcp_files import inspect_file_result
+                            business_status, business_code, registered_file_ids = inspect_file_result(item.content)
+                            if status == "completed" or business_code == "MCP_FILE_RESULT_INVALID":
+                                status, error_code = business_status, business_code
                         if tool_name.endswith((
                             "parse_documents", "read_document_chunks", "read_range", "aggregate", "search", "analyze",
                         )):
@@ -1319,6 +1342,7 @@ class BankRuntimeGatewayMiddleware(MiddlewareBase):
                             _duration_ms(started_at),
                             error_code,
                             **({"knowledge_sources": knowledge_sources} if knowledge_sources is not None else {}),
+                            **({"registered_file_ids": registered_file_ids} if registered_file_ids is not None else {}),
                         )
                         if knowledge_sources is not None:
                             registered = acknowledgement.get("knowledge_sources")

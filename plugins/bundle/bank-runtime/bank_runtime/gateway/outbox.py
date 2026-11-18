@@ -9,6 +9,8 @@ from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable
 
+from .protocol import normalize_registered_file_ids
+
 OUTBOX_STATUSES = frozenset(
     {
         "completed",
@@ -53,6 +55,7 @@ class GatewayResultOutbox:
         error_code: str = "",
         protocol: dict[str, str] | None = None,
         knowledge_sources: list[dict[str, Any]] | None = None,
+        registered_file_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         normalized_status = str(status or "").strip()
         if normalized_status not in OUTBOX_STATUSES:
@@ -80,6 +83,8 @@ class GatewayResultOutbox:
                 raise ValueError("knowledge snapshot too large")
             record["knowledge_sources"] = knowledge_sources
             record["knowledge_expires_at_epoch"] = timestamp + 300
+        if registered_file_ids is not None:
+            record["registered_file_ids"] = normalize_registered_file_ids(registered_file_ids)
         self._atomic_write(self._path(safe_task, safe_call), record)
         return record
 

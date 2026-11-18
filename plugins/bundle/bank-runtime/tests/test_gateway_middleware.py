@@ -29,6 +29,7 @@ from qwenpaw.tool_calls import ToolCoordinator, ToolCoordinatorMiddleware
 class _Client:
     def __init__(self) -> None:
         self.events: list[tuple] = []
+        self.registered_file_results = []
 
     async def preflight(self, tool_name, tool_input, *, call_id, refresh=None):
         self.events.append(("refresh" if refresh is not None else "preflight", tool_name, dict(tool_input), call_id))
@@ -42,8 +43,10 @@ class _Client:
         self.events.append(("guard", decision, preflight["tool_call_id"]))
         return {"status": "executing" if decision == "allow" else "cancelled"}
 
-    async def report_result(self, tool_call_id, status, duration_ms, error_code=""):
+    async def report_result(self, tool_call_id, status, duration_ms, error_code="", *, registered_file_ids=None):
         self.events.append(("result", tool_call_id, status, error_code))
+        if registered_file_ids is not None:
+            self.registered_file_results.append((tool_call_id, list(registered_file_ids)))
         return {"status": status}
 
     async def execute_runtime_tool(self, preflight, tool_name, tool_input):

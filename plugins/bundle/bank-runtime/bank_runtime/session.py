@@ -642,8 +642,13 @@ def _sanitize_value(value: Any, *, tool_payload: bool = False, user_prose: bool 
     if not isinstance(value, dict):
         return value
     metadata = value.get('metadata')
-    injected_ids = metadata.get('runtime_attachment_block_ids') if isinstance(metadata, dict) else None
-    if isinstance(injected_ids, list) and isinstance(value.get('content'), list):
+    injected_ids = []
+    if isinstance(metadata, dict):
+        for marker in ('runtime_attachment_block_ids', 'runtime_mcp_file_block_ids'):
+            items = metadata.get(marker)
+            if isinstance(items, list):
+                injected_ids.extend(items)
+    if injected_ids and isinstance(value.get('content'), list):
         known_ids = {item for item in injected_ids if isinstance(item, str)}
         value = {**value, 'content': [block for block in value['content']
             if not isinstance(block, dict) or block.get('id') not in known_ids]}
@@ -679,6 +684,11 @@ def _sanitize_value(value: Any, *, tool_payload: bool = False, user_prose: bool 
         "token",
         "container_path",
         "runtime_attachment_block_ids",
+        "runtime_mcp_file_block_ids",
+        "runtime_mcp_files",
+        "mcp_file_metadata",
+        "runtime_file_access",
+        "runtime_file_publish",
     }
     result: dict[str, Any] = {}
     for key, item in value.items():

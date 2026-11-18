@@ -380,3 +380,40 @@ def test_guard_outbox_rejects_untrusted_validation_diagnostics(tmp_path, decisio
             'tool_call_id': 'runtime_call_001', 'guard_decision': decision,
             'validation_error_code': diagnostic})
     assert not client.guard_outbox.pending('task_001')
+
+
+@pytest.mark.asyncio
+async def test_registered_file_ids_are_preserved_in_callback_and_outbox_retry(tmp_path, monkeypatch):
+    client = GatewayClient(_config(), outbox=GatewayResultOutbox(tmp_path))
+    requests = []
+
+    async def unavailable(payload):
+        requests.append(payload)
+        raise GatewayError("offline")
+
+    monkeypatch.setattr(client, "_post", unavailable)
+    result = await client.report_result("call_001", "completed", 1, registered_file_ids=["gfile_1", "gfile_1", "gfile_2"])
+    assert result["status"] == "result_pending"
+    assert all(item["registered_file_ids"] == ["gfile_1", "gfile_2"] for item in requests)
+    stored = client.outbox.pending("task_001")[0]
+    assert stored["registered_file_ids"] == ["gfile_1", "gfile_2"]
+    assert "output" not in stored and "result" not in stored
+
+    async def available(payload):
+        assert payload["registered_file_ids"] == ["gfile_1", "gfile_2"]
+        return {"tool_call_id": "call_001", "status": "completed"}
+
+    monkeypatch.setattr(client, "_post", available)
+    await client._flush_pending_results()
+    assert not client.outbox.pending("task_001")
+
+
+@pytest.mark.asyncio
+async def test_callback_rejects_unsanitized_registered_ids_before_transport(tmp_path, monkeypatch):
+    client = GatewayClient(_config(), outbox=GatewayResultOutbox(tmp_path))
+    async def forbidden(payload):
+        pytest.fail("Unsafe file IDs reached transport")
+    monkeypatch.setattr(client, "_post", forbidden)
+    with pytest.raises(ValueError):
+        await client.report_result("call_001", "completed", 1, registered_file_ids=["../private"])
+    assert not client.outbox.pending("task_001")

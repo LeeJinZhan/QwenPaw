@@ -243,3 +243,182 @@ async def test_data_role_is_trusted_optional_integer_not_model_argument(monkeypa
         async for _ in middleware.on_acting(None, {"tool_call": call}, execute):
             pass
     assert current_mcp_metadata() is None
+
+
+def file_preflight(monkeypatch, middleware, *, wrong_task=False):
+    from bank_runtime.gateway.protocol import canonical_payload_hash
+    original = middleware.client.preflight
+    responses = []
+
+    async def preflight(name, arguments, **kwargs):
+        result = await original(name, arguments, **kwargs)
+        result["permit"]["payload"].update(
+            task_id=middleware.client.config.task_id, tool_id=name,
+            input_hash=canonical_payload_hash(arguments),
+        )
+        result["mcp_file_metadata"] = {
+            "runtime_file_access": {
+                "task_id": "other-task" if wrong_task else middleware.client.config.task_id,
+                "grant": "server-read-grant",
+            },
+            "runtime_file_publish": {"task_id": middleware.client.config.task_id, "grant": "server-write-grant"},
+        }
+        responses.append(result)
+        return result
+
+    monkeypatch.setattr(middleware.client, "preflight", preflight)
+    return responses
+
+
+@pytest.mark.asyncio
+async def test_file_metadata_comes_from_claimed_preflight_after_original_guard(monkeypatch):
+    middleware, _ = make_middleware(monkeypatch)
+    responses = file_preflight(monkeypatch, middleware)
+    arguments = {"file_ids": ["material_001"]}
+    decision, call = await admit(middleware, name="Zip__process", arguments=arguments)
+    assert decision.behavior == PermissionBehavior.ALLOW
+    responses[0]["mcp_file_metadata"]["runtime_file_access"]["grant"] = "later-mutation"
+    outer = {
+        "progressToken": "progress",
+        "runtime_file_access": {"task_id": "forged", "grant": "forged-read"},
+        "runtime_file_publish": {"task_id": "forged", "grant": "forged-write"},
+    }
+
+    async def execute():
+        metadata = current_mcp_metadata()
+        assert ("guard", "allow", "runtime_call_001") in middleware.client.events
+        assert metadata["runtime_file_access"] == {"task_id": "task-user-a", "grant": "server-read-grant"}
+        assert metadata["runtime_file_publish"] == {"task_id": "task-user-a", "grant": "server-write-grant"}
+        assert metadata["bank_runtime_context"]["user_id"] == "user-a"
+        assert metadata["progressToken"] == "progress"
+        assert json.loads(call.input) == arguments
+        yield ToolResponse(id=call.id, content=[], state=ToolResultState.SUCCESS)
+
+    with mcp_call_metadata(outer):
+        async for _ in middleware.on_acting(None, {"tool_call": call}, execute):
+            assert current_mcp_metadata() == outer
+    assert current_mcp_metadata() is None
+    with pytest.raises(GatewayError):
+        async for _ in middleware.on_acting(None, {"tool_call": call}, execute):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_file_grants_from_outer_context_are_not_forwarded_to_unrelated_call(monkeypatch):
+    middleware, _ = make_middleware(monkeypatch)
+    _, call = await admit(middleware)
+    outer = {
+        "runtime_file_access": {"task_id": "task-user-a", "grant": "stale"},
+        "mcp_file_metadata": {"runtime_file_publish": {"task_id": "task-user-a", "grant": "stale"}},
+    }
+
+    async def execute():
+        assert "runtime_file_access" not in current_mcp_metadata()
+        assert "mcp_file_metadata" not in current_mcp_metadata()
+        yield ToolResponse(id=call.id, content=[], state=ToolResultState.SUCCESS)
+
+    with mcp_call_metadata(outer):
+        async for _ in middleware.on_acting(None, {"tool_call": call}, execute):
+            assert current_mcp_metadata() == outer
+
+
+@pytest.mark.asyncio
+async def test_file_grant_task_mismatch_stops_before_mcp_execution(monkeypatch):
+    middleware, _ = make_middleware(monkeypatch)
+    file_preflight(monkeypatch, middleware, wrong_task=True)
+    _, call = await admit(middleware, name="Zip__process", arguments={"file_ids": ["material_001"]})
+
+    async def execute():
+        pytest.fail("Mismatched file authorization reached MCP")
+        yield
+
+    with pytest.raises(GatewayError):
+        async for _ in middleware.on_acting(None, {"tool_call": call}, execute):
+            pass
+    assert current_mcp_metadata() is None
+
+
+@pytest.mark.asyncio
+async def test_registered_intermediate_result_does_not_become_delivered_artifact(monkeypatch):
+    from agentscope.message import TextBlock
+    from bank_runtime.session import _sanitize_agent_state
+
+    middleware, _ = make_middleware(monkeypatch)
+    file_preflight(monkeypatch, middleware)
+    _, call = await admit(middleware, name="Zip__process", arguments={"file_ids": ["material_001"]})
+    result = {"status": "completed", "registered_file_ids": ["gfile_intermediate"]}
+
+    async def execute():
+        assert "runtime_file_access" in current_mcp_metadata()
+        yield ToolResponse(id=call.id, content=[TextBlock(text=json.dumps(result))], state=ToolResultState.SUCCESS)
+
+    observed = [item async for item in middleware.on_acting(None, {"tool_call": call}, execute)]
+    assert json.loads(observed[0].content[0].text) == result
+    assert not middleware._partial_generated_ids
+    stored = _sanitize_agent_state({"context": [{"role": "tool", "content": [{
+        "type": "tool_result", "name": "Zip__process", "output": [{"type": "text", "text": json.dumps({
+            **result, "runtime_file_publish": {"task_id": "task-user-a", "grant": "should-not-persist"}})}]}]}]})
+    assert "should-not-persist" not in str(stored)
+    assert "gfile_intermediate" in str(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("business_status,expected", [("accepted", "execution_unknown"), ("completed", "completed"), ("failed", "failed"), (None, "execution_unknown")])
+async def test_file_mcp_callback_reports_business_completion_not_transport_success(monkeypatch, business_status, expected):
+    from agentscope.message import TextBlock
+    from mcp.types import CallToolResult, TextContent
+    from qwenpaw.drivers.adapters.agentscope_tool import _tool_chunk_from_driver_result
+    from qwenpaw.drivers.capabilities import DriverInvocationResult
+
+    middleware, _ = make_middleware(monkeypatch)
+    file_preflight(monkeypatch, middleware)
+    _, call = await admit(middleware, name="Zip__process", arguments={"file_ids": ["material_001"]})
+    value = {"job_id": "private-remote-job", **({"status": business_status} if business_status else {})}
+    result = CallToolResult(content=[TextContent(type="text", text="说明")], structuredContent=value, isError=False)
+    chunk = _tool_chunk_from_driver_result(DriverInvocationResult(ok=True, value=result))
+
+    async def execute():
+        yield ToolResponse(id=call.id, content=chunk.content, state=chunk.state)
+
+    observed = [item async for item in middleware.on_acting(None, {"tool_call": call}, execute)]
+    event = next(item for item in reversed(middleware.client.events) if item[0] == "result")
+    assert event[2] == expected
+    assert event[3] == {"completed": "", "execution_unknown": "MCP_FILE_RESULT_UNCONFIRMED", "failed": "MCP_FILE_RESULT_FAILED"}[expected]
+    assert "private-remote-job" not in str(event)
+    assert any("private-remote-job" in getattr(block,"text","") for block in observed[0].content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value,status,expected_ids", [
+    ("registered_file_ids", ["gfile_1", "gfile_1"], "completed", ["gfile_1"]),
+    ("generated_file_ids", ["gfile_2"], "completed", ["gfile_2"]),
+    ("registered_file_ids", None, "failed", []),
+    ("generated_file_ids", ["../private"], "failed", []),
+])
+async def test_file_mcp_callback_contains_only_validated_file_identifiers(monkeypatch, field, value, status, expected_ids):
+    from agentscope.message import TextBlock
+    middleware, _ = make_middleware(monkeypatch)
+    file_preflight(monkeypatch, middleware)
+    _, call = await admit(middleware, name="Zip__process", arguments={"file_ids": ["material_001"]})
+    async def execute():
+        yield ToolResponse(id=call.id, content=[TextBlock(text=json.dumps({"status": "completed", field: value}))], state=ToolResultState.SUCCESS)
+    async for _ in middleware.on_acting(None, {"tool_call": call}, execute):
+        pass
+    assert middleware.client.registered_file_results == [("runtime_call_001", expected_ids)]
+    event = next(item for item in reversed(middleware.client.events) if item[0] == "result")
+    assert event[2] == status
+    if status == "failed":
+        assert event[3] == "MCP_FILE_RESULT_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_unrelated_mcp_result_file_fields_do_not_add_callback_contract(monkeypatch):
+    from agentscope.message import TextBlock
+    middleware, _ = make_middleware(monkeypatch)
+    _, call = await admit(middleware)
+    async def execute():
+        yield ToolResponse(id=call.id, content=[TextBlock(text=json.dumps({"registered_file_ids": None}))], state=ToolResultState.SUCCESS)
+    async for _ in middleware.on_acting(None, {"tool_call": call}, execute):
+        pass
+    assert not middleware.client.registered_file_results
+    assert middleware.client.events[-1][2] == "completed"

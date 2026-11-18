@@ -32,6 +32,17 @@ def canonical_payload_hash(value: Any) -> str:
     return f"sha256:{digest}"
 
 
+def normalize_registered_file_ids(value: Any) -> list[str]:
+    """Bound callback references without accepting paths, tokens or raw output."""
+    if not isinstance(value, list) or len(value) > 200:
+        raise GatewayProtocolError("registered file identifiers are invalid")
+    allowed = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+    if any(not isinstance(item, str) or not 1 <= len(item) <= 160
+           or any(char not in allowed for char in item) for item in value):
+        raise GatewayProtocolError("registered file identifiers are invalid")
+    return list(dict.fromkeys(value))
+
+
 def validate_tool_permit(
     permit: Mapping[str, Any],
     *,
@@ -96,5 +107,6 @@ __all__ = [
     "PROTOCOL_VERSION",
     "canonical_json",
     "canonical_payload_hash",
+    "normalize_registered_file_ids",
     "validate_tool_permit",
 ]
